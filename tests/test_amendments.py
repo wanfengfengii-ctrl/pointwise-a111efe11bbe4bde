@@ -1,0 +1,133 @@
+from tests.http_fixture import HTTPCase, identifier_path
+
+
+class AmendTests(HTTPCase):
+    def test_refund_after_two_debits(self):
+        first = self.complete_ride('R1')
+        second = self.complete_ride('R2')
+        before = self.quote()
+        request = self.amend_body()
+        self.driver.hold_payment('R:M1')
+        pending = self.assert_pending(self.driver.main('/amend', request))
+        self.assertEqual((8, 5), (pending['before_points'], pending['expected_points']))
+        self.assertEqual((202, pending), self.driver.main('/status/amendment/M1'))
+        self.assert_ledger([('R1', 'debit', 4), ('R2', 'debit', 4)])
+        self.assertEqual(5, self.quote()['total_points'])
+        self.assertEqual((200, before), self.driver.main(identifier_path('/quote', before['quote_id'])))
+        self.driver.restart()
+        refund = self.expect(200, self.driver.release_payment('R:M1'))
+        result = self.expect(200, self.driver.main('/amend', request))
+        self.assertEqual('settled', result['status'])
+        receipt = result['receipt']
+        self.assertEqual([first['payment_receipt'], second['payment_receipt']], receipt['debits'])
+        self.assertEqual(refund, receipt['refund'])
+        self.assertEqual(5, receipt['net_points'])
+        self.assertEqual(3, refund['entry']['points'])
+        self.assertEqual('D:R2', refund['entry']['source_operation_id'])
+        self.assertEqual('R2', refund['entry']['ride_id'])
+        self.assertEqual(15, self.assert_ledger([('R1', 'debit', 4), ('R2', 'debit', 4), ('R2', 'refund', 3)])['balance'])
+        self.assertEqual((200, result), self.driver.main('/status/amendment/M1'))
+        self.assertEqual((200, result), self.driver.main('/amend', request))
+        replay = self.expect(200, self.driver.main('/alight', {'ride_id': 'R2', 'alight_stop': '河东站'}))
+        self.assertEqual(second, replay)
+        order = {key: value for key, value in refund['entry'].items() if key != 'sequence'}
+        self.assertEqual((200, refund), self.driver.wallet('/pay', order))
+        self.assert_ledger([('R1', 'debit', 4), ('R2', 'debit', 4), ('R2', 'refund', 3)])
+
+    def test_other_rider(self):
+        self.complete_ride('R1')
+        self.complete_ride('R2')
+        self.complete_ride('B1', 'B')
+        prior_a, prior_b = self.ledger(), self.ledger('B')
+        before = self.quote()
+        result = self.driver.main('/amend', self.amend_body(predecessor_id='B1'))
+        self.assertEqual({'error': 'invalid_predecessor'}, self.expect(422, result))
+        self.assertEqual(before, self.quote())
+        self.assertEqual(prior_a, self.ledger())
+        self.assertEqual(prior_b, self.ledger('B'))
+        self.expect(404, self.driver.main('/status/amendment/M1'))
+
+    def test_recover_debit(self):
+        self.complete_ride('R1')
+        self.driver.drop_payment_reply('D:R2')
+        response = self.complete_ride('R2', code=202)
+        self.assertEqual('pending', response['payment_status'])
+        self.assertNotIn('payment_receipt', response)
+        original = self.expect(200, self.driver.dropped_reply('D:R2'))
+        self.assertEqual(4, original['entry']['points'])
+        self.assert_ledger([('R1', 'debit', 4), ('R2', 'debit', 4)])
+        payment_path = identifier_path('/status/payment', 'D:R2')
+        self.driver.hide_receipt('D:R2')
+        self.assert_pending(self.driver.main(payment_path))
+        self.driver.hide_receipt('D:R2')
+        self.assert_pending(self.driver.main('/amend', self.amend_body()))
+        self.assert_pending(self.driver.main('/status/amendment/M1'))
+        self.assert_ledger([('R1', 'debit', 4), ('R2', 'debit', 4)])
+        self.complete_ride('B1', 'B')
+        self.assert_ledger([('B1', 'debit', 4)], 'B')
+        self.driver.restart()
+        self.assertEqual(original, self.expect(200, self.driver.main(payment_path))['receipt'])
+        self.driver.drop_payment_reply('R:M1')
+        self.assert_pending(self.driver.main('/amend', self.amend_body()))
+        actual_refund = self.expect(200, self.driver.dropped_reply('R:M1'))
+        self.assertEqual(3, actual_refund['entry']['points'])
+        self.assertEqual(original['entry']['operation_id'], actual_refund['entry']['source_operation_id'])
+        self.assert_ledger([('R1', 'debit', 4), ('R2', 'debit', 4), ('R2', 'refund', 3)])
+        self.driver.restart()
+        settled = self.expect(200, self.driver.main('/amend', self.amend_body()))
+        self.assertEqual(original, settled['receipt']['debits'][1])
+        self.assertEqual(actual_refund, settled['receipt']['refund'])
+        self.assertEqual(5, settled['receipt']['net_points'])
+        self.assertEqual((200, settled), self.driver.main('/status/amendment/M1'))
+        self.assertEqual((200, settled), self.driver.main('/amend', self.amend_body()))
+        self.assertEqual(original, self.expect(200, self.driver.main(payment_path))['receipt'])
+        self.expect(404, self.driver.main('/status/payment/unknown'))
+        self.assert_ledger([('R1', 'debit', 4), ('R2', 'debit', 4), ('R2', 'refund', 3)])
+
+    def test_changed_retry(self):
+        self.complete_ride('R1')
+        self.complete_ride('R2')
+        self.driver.hold_payment('R:M1')
+        request = self.amend_body()
+        pending = self.assert_pending(self.driver.main('/amend', request))
+        prior = self.ledger()
+        changed = {**request, 'ride_id': 'R1'}
+        self.assertEqual({'error': 'amendment_conflict'}, self.expect(409, self.driver.main('/amend', changed)))
+        self.assertEqual((202, pending), self.driver.main('/status/amendment/M1'))
+        self.assertEqual(prior, self.ledger())
+        self.expect(200, self.driver.release_payment('R:M1'))
+        settled = self.expect(200, self.driver.main('/amend', request))
+        prior = self.ledger()
+        self.driver.restart()
+        self.assertEqual({'error': 'amendment_conflict'}, self.expect(409, self.driver.main('/amend', changed)))
+        self.assertEqual((200, settled), self.driver.main('/amend', request))
+        self.assertEqual(prior, self.ledger())
+
+    def test_refund_scope(self):
+        original = self.complete_ride('R1')
+        self.complete_ride('B1', 'B')
+        order = {**original['payment_instruction'], 'operation_id': 'manual-refund', 'kind': 'refund',
+                 'points': 3, 'source_operation_id': 'D:R1'}
+        for change in ({'rider_id': 'B'}, {'day': '2026-11-13'}, {'ride_id': 'B1'},
+                       {'source_operation_id': 'unknown'}, {'points': 5}):
+            with self.subTest(change=change):
+                self.expect(422, self.driver.wallet('/pay', {**order, **change}))
+        self.assert_ledger([('R1', 'debit', 4)])
+        result = self.expect(200, self.driver.wallet('/pay', order))
+        self.assertEqual((200, result), self.driver.wallet('/pay', order))
+        self.assertEqual({'error': 'refund_exceeds_source'}, self.expect(422, self.driver.wallet('/pay', {
+            **order, 'operation_id': 'refund-over', 'points': 2,
+        })))
+        self.assertEqual((200, original['payment_receipt']), self.driver.wallet('/receipt/D%3AR1'))
+        self.assert_ledger([('R1', 'debit', 4), ('R1', 'refund', 3)])
+        self.assert_ledger([('B1', 'debit', 4)], 'B')
+
+    def test_zero_difference(self):
+        self.complete_ride('R1')
+        self.complete_ride('R2')
+        self.complete_ride('R3')
+        result = self.expect(200, self.driver.main('/amend', self.amend_body(ride_id='R3', predecessor_id='R2')))
+        self.assertEqual(12, result['receipt']['net_points'])
+        self.assertIsNone(result['receipt']['refund'])
+        self.assertEqual('R2', self.quote()['lines'][2]['predecessor_id'])
+        self.assert_ledger([('R1', 'debit', 4), ('R2', 'debit', 4), ('R3', 'debit', 4)])

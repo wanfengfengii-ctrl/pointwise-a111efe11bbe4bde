@@ -1,0 +1,8 @@
+{
+  "rider_id": "A",
+  "rides": [
+    {"ride_id": "R1", "board_stop": "榆桥站", "alight_stop": "河东站"},
+    {"ride_id": "R2", "board_stop": "河东站", "alight_stop": "社区中心"}
+  ],
+  "amendment": {"amendment_id": "M1", "ride_id": "R2", "predecessor_id": "R1"}
+}
