@@ -27,8 +27,12 @@ class Relay(JsonHandler):
         key = None
         if method == 'POST' and parts == ('pay',):
             key = ('pay', body.get('operation_id'))
+        elif method == 'POST' and parts == ('waiver',):
+            key = ('waiver', body.get('waiver_id'))
         elif method == 'GET' and len(parts) == 2 and parts[0] == 'receipt':
             key = ('receipt', parts[1])
+        elif method == 'GET' and len(parts) == 2 and parts[0] == 'waiver':
+            key = ('waiver', parts[1])
         elif method == 'GET' and parts == ('ledger',):
             key = ('ledger', query.get('rider_id'), query.get('day'))
         with app.control.lock:
@@ -116,6 +120,20 @@ class Driver:
 
     def hide_ledger(self, rider_id, day):
         self.control.set_rule(('ledger', rider_id, day), 'unavailable')
+
+    def hold_waiver(self, waiver_id):
+        self.control.set_rule(('waiver', waiver_id), 'hold')
+
+    def drop_waiver_reply(self, waiver_id):
+        self.control.set_rule(('waiver', waiver_id), 'drop_reply')
+
+    def hide_waiver(self, waiver_id):
+        self.control.set_rule(('waiver', waiver_id), 'unavailable')
+
+    def release_waiver(self, waiver_id):
+        with self.control.lock:
+            body = self.control.held.pop(waiver_id)
+        return self.wallet('/waiver', body)
 
     def release_payment(self, operation_id):
         with self.control.lock:

@@ -33,11 +33,24 @@ class WalletDayLedger:
         return receipt.entry in self.entries
 
 
+@dataclass(frozen=True)
+class WaiverReceiptView:
+    body: dict
+
+    def matches(self, command):
+        return (self.body.get('waiver_id'), self.body.get('rider_id'), self.body.get('day')) == (
+            command['waiver_id'], command['rider_id'], command['day'])
+
+
 def debit_instruction(rider_id, day, ride_id, quote_id, points):
     return {
         'kind': 'debit', 'operation_id': 'D:' + ride_id, 'rider_id': rider_id,
         'day': day, 'ride_id': ride_id, 'quote_id': quote_id, 'points': points,
     }
+
+
+def waiver_instruction(waiver_id, rider_id, day):
+    return {'waiver_id': waiver_id, 'rider_id': rider_id, 'day': day}
 
 
 class WalletClient:
@@ -75,3 +88,19 @@ class WalletClient:
         if (data['rider_id'], data['day']) != (rider_id, day):
             raise WalletUnavailable
         return WalletDayLedger(rider_id, day, data['balance'], tuple(data['entries']), data['net_points'])
+
+    def read_waiver(self, waiver_id):
+        status, data = self._call('/waiver/' + url_quote(waiver_id, safe=''))
+        if status == 404 and data.get('error') == 'waiver_not_found':
+            return None
+        if status != 200:
+            raise WalletUnavailable
+        return WaiverReceiptView(data)
+
+    def waive(self, command):
+        status, data = self._call('/waiver', command)
+        if status != 200:
+            raise Problem(status, data.get('error', 'wallet_rejected'))
+        if not WaiverReceiptView(data).matches(command):
+            raise WalletUnavailable
+        return WaiverReceiptView(data)

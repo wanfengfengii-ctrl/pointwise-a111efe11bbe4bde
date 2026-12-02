@@ -38,6 +38,7 @@ class FareQuote:
     tariff_code: str
     lines: tuple[FareLine, ...]
     total_points: int
+    waiver_id: str | None = None
 
     @classmethod
     def from_body(cls, body):
@@ -47,6 +48,15 @@ class FareQuote:
         return next(line for line in self.lines if line.ride_id == ride_id)
 
 
+def fare_body(fare: FareQuote):
+    """Serialize a quote, leaving out the waiver marker when no waiver applies."""
+    body = asdict(fare)
+    body['lines'] = [asdict(line) for line in fare.lines]
+    if body.get('waiver_id') is None:
+        body.pop('waiver_id', None)
+    return body
+
+
 class QuoteStore:
     def __init__(self, db):
         self.db = db
@@ -54,7 +64,7 @@ class QuoteStore:
     def save(self, fare: FareQuote):
         self.db.execute(
             'INSERT INTO fare_quotes VALUES (?, ?) ON CONFLICT(quote_id) DO NOTHING',
-            (fare.quote_id, json_text(asdict(fare))),
+            (fare.quote_id, json_text(fare_body(fare))),
         )
         return fare
 
@@ -87,6 +97,21 @@ def build_quote(rider_id, day, history):
     }
     digest = hashlib.sha256(json_text(identity).encode('utf-8')).hexdigest()
     return FareQuote('Q-' + digest, rider_id, day, tariff.code, tuple(lines), sum(line.points for line in lines))
+
+
+def build_waived_quote(rider_id, day, history, waiver_id):
+    """The zero-collection quote in force once a day waiver has taken effect."""
+    tariff = tariff_for_day(parse_billing_day(day))
+    lines = tuple(
+        FareLine(item.ride_id, item.position, item.predecessor_id, 0, 'waived')
+        for item in history
+    )
+    identity = {
+        'rider_id': rider_id, 'day': day, 'tariff_code': tariff.code,
+        'lines': [asdict(line) for line in lines], 'waiver_id': waiver_id,
+    }
+    digest = hashlib.sha256(json_text(identity).encode('utf-8')).hexdigest()
+    return FareQuote('WQ-' + digest, rider_id, day, tariff.code, lines, 0, waiver_id)
 
 
 def quote(db, rider_id, day):

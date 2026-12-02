@@ -5,9 +5,10 @@ from pathlib import Path
 
 from pricing.day import rider_day_key
 from service_support import JsonHandler, Problem, http_server, install_schema, nonempty, require_fields, transaction
-from wallet import balances, ledger, receipts
+from wallet import balances, ledger, receipts, waivers
 from wallet.debits import DebitRequest, debit
 from wallet.refunds import RefundRequest, refund
+from wallet.waivers import read_waiver_receipt, waive_day, waiver_fields
 
 
 def pay(database, body):
@@ -30,6 +31,19 @@ class WalletRequestHandler(JsonHandler):
         if method == 'POST' and parts == ('pay',):
             require_fields(query)
             return 200, pay(database, body)
+        if method == 'POST' and parts == ('waiver',):
+            require_fields(query)
+            request = waiver_fields(body)
+            with transaction(database, write=True) as db:
+                return 200, waive_day(db, request)
+        if method == 'GET' and len(parts) == 2 and parts[0] == 'waiver':
+            require_fields(query)
+            waiver_id = nonempty(parts[1], 'waiver_id')
+            with transaction(database) as db:
+                receipt = read_waiver_receipt(db, waiver_id)
+            if receipt is None:
+                raise Problem(404, 'waiver_not_found')
+            return 200, receipt
         if method == 'GET' and len(parts) == 2 and parts[0] == 'receipt':
             require_fields(query)
             operation_id = nonempty(parts[1], 'operation_id')
@@ -53,7 +67,7 @@ class WalletRequestHandler(JsonHandler):
 
 def serve_wallet(database, accounts, host='127.0.0.1', port=0):
     with transaction(database, write=True) as db:
-        install_schema(db, balances.SCHEMA + ledger.SCHEMA + receipts.SCHEMA)
+        install_schema(db, balances.SCHEMA + ledger.SCHEMA + receipts.SCHEMA + waivers.SCHEMA)
         balances.initialize_accounts(db, accounts)
     return http_server(WalletRequestHandler, host, port, database=database)
 
